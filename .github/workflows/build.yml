@@ -1,0 +1,199 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.0.0). Leave empty for a build-only run.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GRADLE_VERSION: 8.11.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache Gradle distribution
+        uses: actions/cache@v5
+        with:
+          path: ~/gradle-dist
+          key: gradle-dist-${{ env.GRADLE_VERSION }}
+
+      - name: Install Gradle
+        run: |
+          DEST="$HOME/gradle-dist"
+          BIN="$DEST/gradle-${GRADLE_VERSION}/bin"
+          if [ ! -x "$BIN/gradle" ]; then
+            mkdir -p "$DEST"
+            F="$RUNNER_TEMP/gradle-${GRADLE_VERSION}-bin.zip"
+            ok=0
+            for round in 1 2 3; do
+              for url in \
+                "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" \
+                "https://mirrors.cloud.tencent.com/gradle/gradle-${GRADLE_VERSION}-bin.zip" \
+                "https://repo.huaweicloud.com/gradle/gradle-${GRADLE_VERSION}-bin.zip" \
+                "https://mirrors.aliyun.com/gradle/gradle-${GRADLE_VERSION}-bin.zip" \
+                "https://github.com/gradle/gradle-distributions/releases/download/v${GRADLE_VERSION}/gradle-${GRADLE_VERSION}-bin.zip" \
+                "https://downloads.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"; do
+                rm -f "$F"
+                if curl -fsSL --retry 2 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 240 -o "$F" "$url" \
+                   && unzip -tq "$F" > /dev/null 2>&1; then
+                  echo "downloaded from $url"; ok=1; break 2
+                fi
+                echo "download failed from $url"
+              done
+              echo "round $round failed, waiting before retry"; sleep 20
+            done
+            if [ "$ok" = 1 ]; then
+              unzip -q "$F" -d "$DEST"
+            fi
+          fi
+          if [ -x "$BIN/gradle" ]; then
+            echo "$BIN" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Gradle ${GRADLE_VERSION} could not be downloaded, using preinstalled Gradle"
+            command -v gradle > /dev/null || { echo "No Gradle available"; exit 1; }
+          fi
+
+      - name: Install Android 16 (API 36) platform
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-36" "build-tools;36.0.0"
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag=""
+          fi
+          if [ -n "$tag" ]; then
+            if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tags must use vMAJOR.MINOR.PATCH (received: $tag)."
+              exit 1
+            fi
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            patch="${BASH_REMATCH[3]}"
+            name="${tag#v}"
+            code=$((1000000 + major * 1000000 + minor * 1000 + patch))
+          else
+            name="1.0"
+            code="1"
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Restore release signing key
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS_B64="${RELEASE_KEYSTORE_BASE64:-$KEYSTORE_BASE64}"
+          KS_SP="${RELEASE_STORE_PASSWORD:-$KEYSTORE_PASSWORD}"
+          KS_AL="${RELEASE_KEY_ALIAS:-$KEY_ALIAS}"
+          KS_KP="${RELEASE_KEY_PASSWORD:-$KEY_PASSWORD}"
+          KS_KP="${KS_KP:-$KS_SP}"
+          if [ -n "$KS_B64" ] && [ -n "$KS_SP" ] && [ -n "$KS_AL" ]; then
+            echo "$KS_B64" | base64 -d > ctd-release.jks
+            {
+              echo "storeFile=ctd-release.jks"
+              echo "storePassword=$KS_SP"
+              echo "keyAlias=$KS_AL"
+              echo "keyPassword=$KS_KP"
+            } > keystore.properties
+            echo "Release keystore restored."
+          elif [ -n "${{ steps.version.outputs.tag }}" ]; then
+            echo "::error::RELEASE_KEYSTORE_BASE64 (or KEYSTORE_BASE64) secrets are required to publish a release."
+            exit 1
+          else
+            echo "::warning::No release keystore secret; falling back to debug signing."
+          fi
+
+      - name: Build release APK
+        run: |
+          gradle --version
+          for attempt in 1 2 3; do
+            if gradle assembleRelease --no-daemon --stacktrace --max-workers=2 \
+              "-PctdVersionName=${{ steps.version.outputs.name }}" \
+              "-PctdVersionCode=${{ steps.version.outputs.code }}" \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              -Dorg.gradle.internal.http.socketTimeout=60000; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "Gradle build attempt $attempt failed, retrying in 20s..."
+            sleep 20
+          done
+
+      - name: Collect release APK
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          mkdir -p dist
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          test -f "$APK"
+          cp "$APK" "dist/ctd-v${VERSION_NAME}.apk"
+          cp "$APK" "ctd.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs ctd.apk | head -n3
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ctd.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.tag != ''
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ctd ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          make_latest: true
+          files: dist/*.apk
+          fail_on_unmatched_files: true

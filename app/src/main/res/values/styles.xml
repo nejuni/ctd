@@ -1,0 +1,17 @@
+<resources>
+<style name="App" parent="android:Theme.Material.NoActionBar">
+    <item name="android:windowBackground">@color/bg</item>
+    <item name="android:colorAccent">@color/rose</item>
+    <item name="android:textColorPrimary">@color/fg</item>
+    <item name="android:textColorSecondary">@color/sub</item>
+    <item name="android:statusBarColor">@color/bg</item>
+    <item name="android:navigationBarColor">@color/bg</item>
+    <item name="android:alertDialogTheme">@style/Pop</item>
+</style>
+<style name="Pop" parent="android:Theme.Material.Dialog.Alert">
+    <item name="android:windowBackground">@drawable/panel</item>
+    <item name="android:colorAccent">@color/rose</item>
+    <item name="android:textColorPrimary">@color/fg</item>
+    <item name="android:textColorAlertDialogListItem">@color/fg</item>
+</style>
+</resources>
