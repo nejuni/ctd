@@ -20,15 +20,25 @@ import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.ShapeDrawable;
 import android.graphics.drawable.shapes.OvalShape;
 import android.os.Build;
+import android.text.Editable;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsetsController;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.CheckedTextView;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
@@ -36,7 +46,9 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
 import java.util.Locale;
+import java.util.function.Consumer;
 
 /**
  * Shared theme palette (9 juni themes + Pure AMOLED + Accent) and zero-animation UI helpers.
@@ -305,9 +317,329 @@ final class ThemeUi {
         }
     }
 
-    // ------------------------------------------------------------------ Full-screen Settings overlay
+    // ------------------------------------------------------------------ juni-style search dock, popup & highlight
 
-    static LinearLayout buildSettingsOverlay(final Activity a, final Runnable onClose) {
+    static int highlightColor() {
+        return (ACC & 0x00FFFFFF) | 0x40000000;
+    }
+
+    static boolean matchesWords(String hay, String[] words) {
+        for (String w : words) if (!w.isEmpty() && !hay.contains(w)) return false;
+        return true;
+    }
+
+    static CharSequence hilite(String text, String term) {
+        if (text == null) return "";
+        if (term == null || term.trim().isEmpty()) return text;
+        String low = text.toLowerCase(Locale.ROOT);
+        if (low.length() != text.length()) return text;
+        SpannableString ss = new SpannableString(text);
+        boolean any = false;
+        for (String t : term.trim().toLowerCase(Locale.ROOT).split("\\s+")) {
+            if (t.isEmpty()) continue;
+            int from = 0, i;
+            while ((i = low.indexOf(t, from)) >= 0) {
+                ss.setSpan(new ForegroundColorSpan(ACC), i, i + t.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ss.setSpan(new StyleSpan(Typeface.BOLD), i, i + t.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                from = i + t.length();
+                any = true;
+            }
+        }
+        return any ? ss : text;
+    }
+
+    static final class SearchFab extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final float d;
+
+        SearchFab(Context c, View.OnClickListener click) {
+            super(c);
+            d = c.getResources().getDisplayMetrics().density;
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(1.8f * d);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeJoin(Paint.Join.ROUND);
+            p.setColor(FG);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.OVAL);
+            bg.setColor(CARD);
+            bg.setStroke(dp(c, 1), LINE);
+            setBackground(new RippleDrawable(ColorStateList.valueOf(withAlpha(ACC, 0x33)), bg, new ShapeDrawable(new OvalShape())));
+            setClickable(true);
+            setContentDescription("Search");
+            setOnClickListener(click);
+        }
+
+        void setActive(boolean active) {
+            int col = active ? ACC : FG;
+            if (p.getColor() != col) {
+                p.setColor(col);
+                invalidate();
+            }
+        }
+
+        @Override protected void onDraw(Canvas cv) {
+            float ox = (getWidth() - 24 * d) / 2f, oy = (getHeight() - 24 * d) / 2f;
+            path.reset();
+            cv.drawCircle(ox + 10.5f * d, oy + 10.5f * d, 6f * d, p);
+            path.moveTo(ox + 15f * d, oy + 15f * d);
+            path.lineTo(ox + 20f * d, oy + 20f * d);
+            cv.drawPath(path, p);
+        }
+    }
+
+    static void showIme(Context c, View v) {
+        if (v == null) return;
+        v.requestFocus();
+        InputMethodManager im = c.getSystemService(InputMethodManager.class);
+        if (im != null) im.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    static void hideIme(Context c, View v) {
+        if (v == null) return;
+        v.clearFocus();
+        InputMethodManager im = c.getSystemService(InputMethodManager.class);
+        if (im != null) im.hideSoftInputFromWindow(v.getWindowToken(), 0);
+    }
+
+    static View buildSearchPill(final Activity a, String hint, EditText[] outEdit,
+                                final Consumer<String> onQuery, final Runnable onImeSearch) {
+        LinearLayout bar = new LinearLayout(a);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setMinimumHeight(dp(a, 48));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(CARD);
+        bg.setCornerRadius(dp(a, 24));
+        bg.setStroke(dp(a, 1), LINE);
+        bar.setBackground(bg);
+        bar.setVisibility(View.GONE);
+
+        final EditText ed = new EditText(a);
+        ed.setHint(hint);
+        ed.setHintTextColor(DIM);
+        ed.setTextColor(FG);
+        ed.setHighlightColor(withAlpha(ACC, 0x55));
+        ed.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        ed.setSingleLine(true);
+        ed.setBackground(null);
+        ed.setPadding(dp(a, 18), dp(a, 10), dp(a, 6), dp(a, 10));
+        ed.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+
+        final TextView clearBtn = tv(a, "\u2715", 16, DIM, false);
+        clearBtn.setGravity(Gravity.CENTER);
+        clearBtn.setVisibility(View.GONE);
+        clearBtn.setOnClickListener(v -> ed.setText(""));
+
+        ed.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a1, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a1, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                String q = s.toString();
+                clearBtn.setVisibility(q.isEmpty() ? View.GONE : View.VISIBLE);
+                onQuery.accept(q.trim());
+            }
+        });
+        ed.setOnEditorActionListener((v, actionId, ev) -> {
+            if (onImeSearch != null) onImeSearch.run();
+            else hideIme(a, v);
+            return true;
+        });
+
+        bar.addView(ed, new LinearLayout.LayoutParams(0, -2, 1));
+        bar.addView(clearBtn, new LinearLayout.LayoutParams(dp(a, 44), dp(a, 44)));
+        outEdit[0] = ed;
+        return bar;
+    }
+
+    static LinearLayout.LayoutParams searchPillParams(Context c) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(dp(c, 12), dp(c, 6), dp(c, 66), dp(c, 10));
+        return lp;
+    }
+
+    static ScrollView buildResultsPopup(final Context c, LinearLayout box) {
+        box.setOrientation(LinearLayout.VERTICAL);
+        ScrollView sv = new ScrollView(c) {
+            @Override protected void onMeasure(int w, int h) {
+                int cap = Math.min(MeasureSpec.getSize(h), dp(c, 300));
+                super.onMeasure(w, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST));
+            }
+        };
+        GradientDrawable rbg = new GradientDrawable();
+        rbg.setColor(CARD);
+        rbg.setCornerRadius(dp(c, 16));
+        rbg.setStroke(dp(c, 1), LINE);
+        sv.setBackground(rbg);
+        sv.setClipToOutline(true);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.setVisibility(View.GONE);
+        sv.addView(box, new ViewGroup.LayoutParams(-1, -2));
+        return sv;
+    }
+
+    static FrameLayout.LayoutParams resultsPopupParams(Context c) {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        lp.setMargins(dp(c, 12), 0, dp(c, 12), dp(c, 4));
+        return lp;
+    }
+
+    static View resultDivider(Context c) {
+        View div = new View(c);
+        div.setBackgroundColor(LINE);
+        LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(-1, 1);
+        dl.setMargins(dp(c, 12), 0, dp(c, 12), 0);
+        div.setLayoutParams(dl);
+        return div;
+    }
+
+    static View resultRow(Context c, String t1, String t2, String right, String term, View.OnClickListener l) {
+        LinearLayout row = new LinearLayout(c);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(c, 14), dp(c, 10), dp(c, 14), dp(c, 10));
+        row.setBackground(rowRipple());
+        LinearLayout col = new LinearLayout(c);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView a1 = tv(c, "", 15, FG, false);
+        a1.setText(hilite(t1, term));
+        a1.setSingleLine(true);
+        a1.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(a1);
+        if (t2 != null && !t2.isEmpty()) {
+            TextView a2 = tv(c, "", 12, DIM, false);
+            a2.setText(hilite(t2, term));
+            a2.setSingleLine(true);
+            a2.setEllipsize(TextUtils.TruncateAt.END);
+            col.addView(a2);
+        }
+        row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
+        if (right != null && !right.isEmpty()) {
+            TextView r = tv(c, right, 12, DIM, false);
+            r.setPadding(dp(c, 8), 0, 0, 0);
+            row.addView(r);
+        }
+        row.setOnClickListener(l);
+        return row;
+    }
+
+    static void addNoMatches(Context c, LinearLayout box) {
+        TextView none = tv(c, "No matches", 14, DIM, false);
+        none.setPadding(dp(c, 18), dp(c, 16), dp(c, 18), dp(c, 16));
+        box.addView(none);
+    }
+
+    // ------------------------------------------------------------------ Full-screen Settings overlay with search popup
+
+    static final class SettingEntry {
+        final View view;
+        final String title, sub, section, hay;
+        SettingEntry(View view, String title, String sub, String section, String extra) {
+            this.view = view;
+            this.title = title;
+            this.sub = sub;
+            this.section = section;
+            this.hay = (title + " " + sub + " " + section + " " + extra).toLowerCase(Locale.ROOT);
+        }
+    }
+
+    static final class SettingsOverlay {
+        final LinearLayout root;
+        private final Activity activity;
+        private final ScrollView scroll;
+        private final View searchBar;
+        private final EditText searchBox;
+        private final LinearLayout results;
+        private final ScrollView resultsScroll;
+        private final ArrayList<SettingEntry> entries;
+        private View firstHit, highlighted;
+
+        SettingsOverlay(Activity a, LinearLayout root, ScrollView scroll, ArrayList<SettingEntry> entries) {
+            this.activity = a;
+            this.root = root;
+            this.scroll = scroll;
+            this.entries = entries;
+            this.results = new LinearLayout(a);
+            this.resultsScroll = buildResultsPopup(a, results);
+            EditText[] ed = new EditText[1];
+            this.searchBar = buildSearchPill(a, "Search settings\u2026", ed, this::refresh, () -> {
+                if (firstHit != null) jumpTo(firstHit);
+                else hideIme(a, searchBoxRef());
+            });
+            this.searchBox = ed[0];
+        }
+
+        private EditText searchBoxRef() { return searchBox; }
+
+        void attach(FrameLayout contentFrame) {
+            contentFrame.addView(resultsScroll, resultsPopupParams(activity));
+            root.addView(searchBar, searchPillParams(activity));
+        }
+
+        boolean isSearchOpen() {
+            return searchBar.getVisibility() == View.VISIBLE;
+        }
+
+        void setSearchOpen(boolean show) {
+            searchBar.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) {
+                showIme(activity, searchBox);
+            } else {
+                if (searchBox.length() > 0) searchBox.setText("");
+                hideIme(activity, searchBox);
+                firstHit = null;
+                results.removeAllViews();
+                resultsScroll.setVisibility(View.GONE);
+            }
+        }
+
+        void onClose() {
+            hideIme(activity, searchBox);
+            resultsScroll.setVisibility(View.GONE);
+        }
+
+        private void refresh(String term) {
+            results.removeAllViews();
+            firstHit = null;
+            if (!isSearchOpen() || term.isEmpty()) {
+                resultsScroll.setVisibility(View.GONE);
+                return;
+            }
+            String[] words = term.toLowerCase(Locale.ROOT).split("\\s+");
+            int n = 0;
+            for (SettingEntry e : entries) {
+                if (!matchesWords(e.hay, words)) continue;
+                if (n == 0) firstHit = e.view;
+                if (n > 0) results.addView(resultDivider(activity));
+                final View target = e.view;
+                results.addView(resultRow(activity, e.title, e.sub, e.section, term, v -> jumpTo(target)));
+                n++;
+            }
+            if (n == 0) addNoMatches(activity, results);
+            resultsScroll.setVisibility(View.VISIBLE);
+            resultsScroll.scrollTo(0, 0);
+        }
+
+        private void jumpTo(final View target) {
+            hideIme(activity, searchBox);
+            resultsScroll.setVisibility(View.GONE);
+            if (highlighted != null && highlighted != target) highlighted.setBackground(roundBg(activity, CARD, 12, 0, 0));
+            highlighted = target;
+            target.setBackground(roundBg(activity, highlightColor(), 12, 0, 0));
+            final Runnable sc = () -> scroll.smoothScrollTo(0, Math.max(0, target.getTop() - dp(activity, 40)));
+            scroll.post(sc);
+            scroll.postDelayed(sc, 300);
+            scroll.postDelayed(() -> {
+                if (highlighted == target) {
+                    target.setBackground(roundBg(activity, CARD, 12, 0, 0));
+                    highlighted = null;
+                }
+            }, 4500);
+        }
+    }
+
+    static SettingsOverlay buildSettingsOverlay(final Activity a, final Runnable onClose) {
         LinearLayout view = new LinearLayout(a);
         view.setOrientation(LinearLayout.VERTICAL);
         view.setBackgroundColor(BG);
@@ -323,12 +655,16 @@ final class ThemeUi {
         view.addView(head);
 
         ScrollView sv = new ScrollView(a);
+        sv.setClipToPadding(false);
         LinearLayout content = new LinearLayout(a);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(a, 16), dp(a, 4), dp(a, 16), dp(a, 24));
+        content.setPadding(dp(a, 16), dp(a, 4), dp(a, 16), dp(a, 76));
         sv.addView(content);
-        view.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
+        FrameLayout frame = new FrameLayout(a);
+        frame.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+        view.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
 
+        ArrayList<SettingEntry> entries = new ArrayList<>();
         TextView hdr = tv(a, "APPEARANCE", 11, ACC, true);
         hdr.setPadding(dp(a, 4), dp(a, 8), dp(a, 4), dp(a, 6));
         content.addView(hdr);
@@ -377,6 +713,8 @@ final class ThemeUi {
             row.addView(cell, cl);
         }
         content.addView(tCard);
+        entries.add(new SettingEntry(tCard, "Theme", "Colors for the whole app", "APPEARANCE",
+                "classic oled reading solarized gruvbox nord amber everforest rose pine amoled black"));
 
         // Pure AMOLED switch
         LinearLayout aCard = card(a);
@@ -400,6 +738,8 @@ final class ThemeUi {
         aCard.addView(amSw);
         aCard.setOnClickListener(v -> amSw.setChecked(!amSw.isChecked()));
         content.addView(aCard);
+        entries.add(new SettingEntry(aCard, "Pure AMOLED background",
+                "Use true #000000 black background with any theme", "APPEARANCE", "000000 oled dark"));
 
         // Accent color
         LinearLayout cCard = card(a);
@@ -446,8 +786,11 @@ final class ThemeUi {
         }
         cCard.addView(swRow);
         content.addView(cCard);
+        entries.add(new SettingEntry(cCard, "Accent color", "Highlight color and custom hex", "APPEARANCE", "hex swatch custom"));
 
-        return view;
+        SettingsOverlay so = new SettingsOverlay(a, view, sv, entries);
+        so.attach(frame);
+        return so;
     }
 
     private static LinearLayout card(Context c) {

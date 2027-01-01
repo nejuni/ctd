@@ -9,10 +9,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
-import android.text.Editable;
-import android.text.TextWatcher;
 import android.view.*;
-import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import java.io.*;
 import java.nio.file.*;
@@ -25,13 +22,18 @@ public class MainActivity extends Activity {
     private static final ChronoUnit[] UNITS = {ChronoUnit.YEARS, ChronoUnit.MONTHS, ChronoUnit.WEEKS, ChronoUnit.DAYS, ChronoUnit.HOURS, ChronoUnit.MINUTES, ChronoUnit.SECONDS};
     private static final String[] SHORT = {"y", "m", "w", "d", "h", "min", "s"};
     private CursorAdapter adapter;
-    private TextView title, onTab, doneTab, searchToggle;
+    private TextView title, onTab, doneTab;
+    private LinearLayout bar;
+    private View searchBar;
     private EditText searchBox;
-    private LinearLayout settingsView;
+    private LinearLayout resultsBox;
+    private ScrollView resultsScroll;
+    private ThemeUi.SearchFab searchFab;
+    private ThemeUi.SettingsOverlay settings;
     private ListView list;
     private Button undo;
     private boolean done, busy, settingsOpen;
-    private String query = "";
+    private long highlightId = -1, firstHitId = -1;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable hideUndo = () -> undo.setVisibility(View.GONE);
     private final Runnable tick = new Runnable() {
@@ -53,10 +55,11 @@ public class MainActivity extends Activity {
         outer.setBackgroundColor(ThemeUi.BG);
         outer.setFitsSystemWindows(true);
 
-        LinearLayout root = new LinearLayout(this), bar = new LinearLayout(this), pill = new LinearLayout(this);
+        LinearLayout root = new LinearLayout(this), pill = new LinearLayout(this);
+        bar = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
 
-        // Top header: Title + Search toggle + Settings gear
+        // Top header: Title + Settings gear
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
@@ -67,38 +70,21 @@ public class MainActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
 
-        searchToggle = ThemeUi.tv(this, "Search", 13, ThemeUi.DIM, true);
-        searchToggle.setPadding(dp(10), dp(8), dp(10), dp(8));
-        searchToggle.setBackground(ThemeUi.rowRipple());
-        searchToggle.setOnClickListener(v -> toggleSearch());
-        head.addView(searchToggle);
-
         View gear = ThemeUi.iconBtn(this, "Settings", false, v -> openSettings());
         head.addView(gear, new LinearLayout.LayoutParams(dp(42), dp(42)));
         root.addView(head);
 
-        // Inline search box (hidden until tapped)
-        searchBox = new EditText(this);
-        searchBox.setHint("Search countdowns\u2026");
-        searchBox.setSingleLine(true);
-        ThemeUi.styleEditText(searchBox);
-        searchBox.setVisibility(View.GONE);
-        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(-1, -2);
-        sblp.setMargins(dp(16), 0, dp(16), dp(6));
-        searchBox.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int a, int b1, int c) {}
-            @Override public void onTextChanged(CharSequence s, int a, int b1, int c) {}
-            @Override public void afterTextChanged(Editable s) {
-                query = s.toString().trim();
-                load();
-            }
-        });
-        root.addView(searchBox, sblp);
-
+        FrameLayout body = new FrameLayout(this);
         list = new ListView(this);
         list.setDivider(new ColorDrawable(ThemeUi.LINE));
         list.setDividerHeight(dp(1));
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        list.setClipToPadding(false);
+        list.setPadding(0, 0, 0, dp(64));
+        body.addView(list, new FrameLayout.LayoutParams(-1, -1));
+        resultsBox = new LinearLayout(this);
+        resultsScroll = ThemeUi.buildResultsPopup(this, resultsBox);
+        body.addView(resultsScroll, ThemeUi.resultsPopupParams(this));
+        root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         adapter = new CursorAdapter(this, null, 0) {
             @Override public View newView(Context c, Cursor q, ViewGroup p) {
                 LinearLayout row = new LinearLayout(c);
@@ -118,7 +104,8 @@ public class MainActivity extends Activity {
             }
             @Override public void bindView(View v, Context c, Cursor q) {
                 VH vh = (VH) v.getTag();
-                long end = q.getLong(2), now = System.currentTimeMillis();
+                long id = q.getLong(0), end = q.getLong(2), now = System.currentTimeMillis();
+                v.setBackgroundColor(highlightId == id ? ThemeUi.highlightColor() : 0);
                 vh.t1.setText((q.getInt(3) == 1 ? "\ud83d\udccc " : "") + q.getString(1));
                 vh.t2.setTextColor(done ? ThemeUi.DIM : ThemeUi.ACC);
                 vh.t2.setText((done ? "-" + span(end, now) + " late" : span(now, end + 999)) + "\n"
@@ -163,11 +150,22 @@ public class MainActivity extends Activity {
         bar.addView(plus, at);
         root.addView(bar);
 
+        EditText[] ed = new EditText[1];
+        searchBar = ThemeUi.buildSearchPill(this, "Search countdowns\u2026", ed, this::refreshResults, () -> {
+            if (firstHitId >= 0) jumpTo(firstHitId);
+            else ThemeUi.hideIme(this, searchBox);
+        });
+        searchBox = ed[0];
+        root.addView(searchBar, ThemeUi.searchPillParams(this));
+
         outer.addView(root, new FrameLayout.LayoutParams(-1, -1));
-        settingsView = ThemeUi.buildSettingsOverlay(this, this::closeSettings);
-        outer.addView(settingsView, new FrameLayout.LayoutParams(-1, -1));
+        settings = ThemeUi.buildSettingsOverlay(this, this::closeSettings);
+        outer.addView(settings.root, new FrameLayout.LayoutParams(-1, -1));
+        searchFab = new ThemeUi.SearchFab(this, v -> onSearchFab());
+        outer.addView(searchFab, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM | Gravity.END));
         setContentView(outer);
         ThemeUi.applyWindow(this);
+        updateSearchFab();
 
         if (ThemeUi.prefs(this).getBoolean("reopenSettings", false)) {
             ThemeUi.prefs(this).edit().putBoolean("reopenSettings", false).apply();
@@ -178,37 +176,131 @@ public class MainActivity extends Activity {
         if (getIntent().getBooleanExtra("add", false) && b == null) askName();
     }
 
-    private void toggleSearch() {
-        boolean show = searchBox.getVisibility() != View.VISIBLE;
-        searchBox.setVisibility(show ? View.VISIBLE : View.GONE);
-        searchToggle.setTextColor(show ? ThemeUi.ACC : ThemeUi.DIM);
-        if (show) {
-            searchBox.requestFocus();
-            InputMethodManager im = getSystemService(InputMethodManager.class);
-            if (im != null) im.showSoftInput(searchBox, InputMethodManager.SHOW_IMPLICIT);
+    private boolean isSearchOpen() {
+        return searchBar != null && searchBar.getVisibility() == View.VISIBLE;
+    }
+
+    private void onSearchFab() {
+        if (settingsOpen) {
+            settings.setSearchOpen(!settings.isSearchOpen());
         } else {
-            searchBox.setText("");
-            query = "";
-            InputMethodManager im = getSystemService(InputMethodManager.class);
-            if (im != null) im.hideSoftInputFromWindow(searchBox.getWindowToken(), 0);
-            load();
+            setSearchOpen(!isSearchOpen());
         }
+        updateSearchFab();
+    }
+
+    private void updateSearchFab() {
+        if (searchFab == null) return;
+        boolean dockedBottom = settingsOpen || isSearchOpen();
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) searchFab.getLayoutParams();
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        if (dockedBottom) lp.setMargins(0, 0, dp(10), dp(10));
+        else lp.setMargins(0, 0, dp(20), dp(88));
+        searchFab.setLayoutParams(lp);
+        searchFab.setActive(settingsOpen ? settings.isSearchOpen() : isSearchOpen());
+    }
+
+    private void setSearchOpen(boolean show) {
+        searchBar.setVisibility(show ? View.VISIBLE : View.GONE);
+        bar.setVisibility(show ? View.GONE : View.VISIBLE);
+        if (show) {
+            ThemeUi.showIme(this, searchBox);
+        } else {
+            if (searchBox.length() > 0) searchBox.setText("");
+            ThemeUi.hideIme(this, searchBox);
+            firstHitId = -1;
+            resultsBox.removeAllViews();
+            resultsScroll.setVisibility(View.GONE);
+            if (highlightId >= 0) {
+                highlightId = -1;
+                adapter.notifyDataSetChanged();
+            }
+        }
+        updateSearchFab();
+    }
+
+    private void refreshResults(String term) {
+        resultsBox.removeAllViews();
+        firstHitId = -1;
+        if (!isSearchOpen() || term.isEmpty()) {
+            resultsScroll.setVisibility(View.GONE);
+            return;
+        }
+        Cursor c = adapter.getCursor();
+        String[] words = term.toLowerCase(java.util.Locale.ROOT).split("\\s+");
+        long now = System.currentTimeMillis();
+        int n = 0;
+        if (c != null) {
+            for (int i = 0, cnt = c.getCount(); i < cnt && n < 100; i++) {
+                if (!c.moveToPosition(i)) break;
+                long id = c.getLong(0), end = c.getLong(2);
+                String name = c.getString(1);
+                String hay = name.toLowerCase(java.util.Locale.ROOT);
+                if (!ThemeUi.matchesWords(hay, words)) continue;
+                if (n == 0) firstHitId = id;
+                if (n > 0) resultsBox.addView(ThemeUi.resultDivider(this));
+                String sub = (done ? "-" + span(end, now) + " late" : span(now, end + 999));
+                String right = android.text.format.DateFormat.format("dd MMM", end).toString();
+                resultsBox.addView(ThemeUi.resultRow(this, (c.getInt(3) == 1 ? "\ud83d\udccc " : "") + name,
+                        sub, right, term, v -> jumpTo(id)));
+                n++;
+            }
+        }
+        if (n == 0) ThemeUi.addNoMatches(this, resultsBox);
+        resultsScroll.setVisibility(View.VISIBLE);
+        resultsScroll.scrollTo(0, 0);
+    }
+
+    private void jumpTo(final long id) {
+        ThemeUi.hideIme(this, searchBox);
+        resultsScroll.setVisibility(View.GONE);
+        Cursor c = adapter.getCursor();
+        int found = -1;
+        if (c != null) {
+            for (int i = 0, cnt = c.getCount(); i < cnt; i++) {
+                if (c.moveToPosition(i) && c.getLong(0) == id) { found = i; break; }
+            }
+        }
+        if (found < 0) {
+            Toast.makeText(this, "Not in this tab", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        highlightId = id;
+        adapter.notifyDataSetChanged();
+        final int pos = found;
+        final Runnable sc = () -> list.setSelectionFromTop(pos, dp(24));
+        list.post(sc);
+        list.postDelayed(sc, 300);
+        handler.postDelayed(() -> {
+            if (highlightId == id) {
+                highlightId = -1;
+                adapter.notifyDataSetChanged();
+            }
+        }, 4500);
     }
 
     private void openSettings() {
         settingsOpen = true;
-        settingsView.setVisibility(View.VISIBLE);
+        ThemeUi.hideIme(this, searchBox);
+        settings.root.setVisibility(View.VISIBLE);
+        updateSearchFab();
     }
 
     private void closeSettings() {
         settingsOpen = false;
-        settingsView.setVisibility(View.GONE);
+        settings.onClose();
+        settings.root.setVisibility(View.GONE);
+        updateSearchFab();
     }
 
     @Override @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (settingsOpen) { closeSettings(); return; }
-        if (searchBox.getVisibility() == View.VISIBLE) { toggleSearch(); return; }
+        if (settingsOpen) {
+            if (settings.isSearchOpen()) { settings.setSearchOpen(false); updateSearchFab(); }
+            else closeSettings();
+            return;
+        }
+        if (isSearchOpen()) { setSearchOpen(false); return; }
         super.onBackPressed();
     }
 
@@ -229,25 +321,18 @@ public class MainActivity extends Activity {
 
     private void show(boolean completed) {
         done = completed;
+        highlightId = -1;
         onTab.setTextColor(done ? ThemeUi.DIM : ThemeUi.ACC);
         doneTab.setTextColor(done ? ThemeUi.ACC : ThemeUi.DIM);
         handler.removeCallbacks(tick);
         load();
         list.setSelection(0);
+        if (isSearchOpen() && searchBox.length() > 0) refreshResults(searchBox.getText().toString().trim());
         if (!done) handler.postDelayed(tick, 1000 - System.currentTimeMillis() % 1000);
     }
 
     private void load() {
-        Cursor c;
-        if (query.isEmpty()) {
-            c = Db.list(this, done);
-        } else {
-            String op = done ? "<=" : ">";
-            c = Db.get(this).rawQuery("SELECT id AS _id, name, end, pinned FROM items WHERE end" + op
-                    + "? AND name LIKE ? ORDER BY pinned DESC, end ASC",
-                    new String[]{"" + System.currentTimeMillis(), "%" + query + "%"});
-        }
-        adapter.changeCursor(c);
+        adapter.changeCursor(Db.list(this, done));
         title.setText((done ? "Completed " : "Ongoing ") + adapter.getCount());
     }
 

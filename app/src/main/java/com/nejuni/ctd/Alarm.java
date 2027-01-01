@@ -19,7 +19,7 @@ public class Alarm extends BroadcastReceiver {
         nm.createNotificationChannel(new NotificationChannel("done", "Completed", NotificationManager.IMPORTANCE_HIGH));
         PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         try (Cursor q = d.rawQuery("SELECT id, name FROM items WHERE told=0 AND end<=" + now, null)) {
-            while (q.moveToNext()) nm.notify(q.getInt(0), new Notification.Builder(c, "done").setSmallIcon(R.drawable.icon)
+            while (q.moveToNext()) nm.notify(q.getInt(0), new Notification.Builder(c, "done").setSmallIcon(R.drawable.ic_notify)
                     .setContentTitle(q.getString(1)).setContentText("Countdown completed").setContentIntent(open).setAutoCancel(true).build());
         }
         d.execSQL("UPDATE items SET told=1 WHERE end<=" + now);
